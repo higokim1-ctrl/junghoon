@@ -1,31 +1,52 @@
 name: Build Taxi APK
 on: workflow_dispatch
-
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
       - uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
-
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-
       - run: unzip -o taxi_sales_android_project.zip -d source
-
-      - run: cd source && gradle :app:assembleDebug
-
+      - run: node source/tests/logic_test.js
+      - run: cd source && gradle :app:assembleRelease
+      - name: Sign and verify APK
+        env:
+          TAXI_SIGNING: ${{ secrets.TAXI_SIGNING }}
+        run: |
+          set -euo pipefail
+          test -n "$TAXI_SIGNING" || exit 1
+          umask 077
+          export KEY_FILE="$RUNNER_TEMP/taxi-signing.p12"
+          export PASS_FILE="$RUNNER_TEMP/taxi-pass"
+          trap 'rm -f "$KEY_FILE" "$PASS_FILE"' EXIT
+          python3 - <<'PY'
+          import os, json, base64
+          x = json.loads(os.environ['TAXI_SIGNING'])
+          with open(os.environ['KEY_FILE'], 'wb') as f:
+              f.write(base64.b64decode(x['keystore'], validate=True))
+          with open(os.environ['PASS_FILE'], 'w') as f:
+              f.write(x['password'])
+          PY
+          export APK_PASSWORD="$(cat "$PASS_FILE")"
+          echo "::add-mask::$APK_PASSWORD"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          mkdir -p output
+          "$tools/zipalign" -p -f 4 source/app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/taxi-aligned.apk"
+          "$tools/apksigner" sign --ks "$KEY_FILE" --ks-type PKCS12 --ks-key-alias taxi --ks-pass env:APK_PASSWORD --key-pass env:APK_PASSWORD --out output/Taxi-Sales-2.0.apk "$RUNNER_TEMP/taxi-aligned.apk"
+          "$tools/apksigner" verify --verbose --print-certs output/Taxi-Sales-2.0.apk
       - uses: actions/upload-artifact@v4
         with:
           name: Taxi-Sales-APK
-          path: source/app/build/outputs/apk/debug/app-debug.apk
+          path: output/*.apk
           if-no-files-found: error
